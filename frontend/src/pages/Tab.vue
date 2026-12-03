@@ -18,9 +18,10 @@ import { BDropdown, BDropdownDivider, BDropdownItem } from "bootstrap-vue-next";
 import { notify } from "@kyvg/vue3-notification";
 import { FontAwesomeIcon } from "@fortawesome/vue-fontawesome";
 import { isLoggedIn } from "../auth-client.js";
-import { getKeySignature } from "../util.ts";
+import { getKeySignature, extractYoutubeVideoID } from "../util.ts";
 import { countIn } from "../count-in.ts";
 import { setupSelection } from "../selection.ts";
+import YoutubeSearch from "../components/YoutubeSearch.vue";
 
 const alphaTab = await import("@coderline/alphatab");
 const { ScrollMode, StaveProfile } = alphaTab;
@@ -46,7 +47,7 @@ export default defineComponent({
 
     youtubePlayer: null,
 
-    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown },
+    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown, YoutubeSearch },
     emits: ["setFixedHeader"],
     data() {
         return {
@@ -114,6 +115,10 @@ export default defineComponent({
             simpleSyncSecond: -1,
             toolbarAutoHide: false,
             isInitializingAudio: false, // Flag to prevent sync point clearing during audio init
+            youtubeLayout: "pip",
+            showYoutubeModal: false,
+            quickYoutubeUrl: "",
+            addingYoutube: false,
         };
     },
     computed: {
@@ -356,6 +361,10 @@ export default defineComponent({
 
             this.setConfig("audio", this.currentAudio);
         },
+
+        youtubeLayout(val) {
+            this.setConfig("youtubeLayout", val);
+        },
     },
 
     // Mounted
@@ -364,6 +373,7 @@ export default defineComponent({
         this.setting = getSetting();
         this.toolbarHidden = this.setting.toolbarAutoHide;
         this.tabID = this.$route.params.id;
+        this.youtubeLayout = this.getConfig("youtubeLayout", "pip");
         const urlParams = new URLSearchParams(window.location.search);
 
         try {
@@ -1605,6 +1615,87 @@ export default defineComponent({
          * this.selectedTrack must be set before calling this function.
          * @returns {boolean}
          */
+        cycleYoutubeLayout() {
+            const order = ["pip", "split", "minimized"];
+            const idx = order.indexOf(this.youtubeLayout);
+            this.youtubeLayout = order[(idx + 1) % order.length];
+        },
+
+        async selectQuickYoutube(item) {
+            this.quickYoutubeUrl = item.videoID;
+            await this.quickAddYoutube(item.title);
+        },
+
+        async quickAddYoutube(customTitle) {
+            this.addingYoutube = true;
+            try {
+                const videoID = extractYoutubeVideoID(this.quickYoutubeUrl);
+                const payload = typeof customTitle === "string" && customTitle ? { videoID, title: customTitle } : { videoID };
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/youtube`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload),
+                });
+                await checkFetch(res);
+                const data = await res.json();
+                this.youtubeList.push({
+                    videoID,
+                    title: data.title || (typeof customTitle === "string" ? customTitle : videoID),
+                    syncMethod: "simple",
+                    simpleSync: 0,
+                    advancedSync: "",
+                });
+                this.quickYoutubeUrl = "";
+                this.showYoutubeModal = false;
+                this.currentAudio = "youtube-" + videoID;
+                notify({ text: "YouTube video linked & saved!", type: "success" });
+            } catch (e) {
+                generalError(e);
+            } finally {
+                this.addingYoutube = false;
+            }
+        },
+
+        async editPlaylists() {
+            const current = Array.isArray(this.tab.playlists) ? this.tab.playlists.join(", ") : "";
+            const input = window.prompt("Playlists / Setlists for this song (comma-separated):", current);
+            if (input === null) {
+                return;
+            }
+            const playlists = input.split(",").map((s) => s.trim()).filter(Boolean);
+            try {
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/playlists`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ playlists }),
+                });
+                await checkFetch(res);
+                this.tab.playlists = playlists;
+                notify({ text: "Playlists updated", type: "success" });
+            } catch (e) {
+                generalError(e);
+            }
+        },
+
+        async toggleFav() {
+            try {
+                const nextFav = !this.tab.fav;
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/fav`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ fav: nextFav }),
+                });
+                await checkFetch(res);
+                this.tab.fav = nextFav;
+                notify({ text: nextFav ? "Saved to Favorites" : "Removed from Favorites", type: "success" });
+            } catch (e) {
+                generalError(e);
+            }
+        },
+
         isDrum() {
             if (!this.api || !this.api.score || !this.api.score.tracks) {
                 return false;
@@ -1807,15 +1898,58 @@ export default defineComponent({
 
 <template>
     <div class="main" :class='{ "light": this.setting.scoreColor === "light" }'>
-        <h1>{{ tab.title }}</h1>
-        <h2>{{ tab.artist }}</h2>
+        <div class="song-header">
+            <div class="song-titles">
+                <h1>{{ tab.title }}</h1>
+                <h2>{{ tab.artist }}</h2>
+            </div>
+            <div class="header-actions" v-if="isLoggedIn">
+                <button class="btn btn-sm btn-outline-light" @click="editPlaylists" title="Assign playlists / setlists">
+                    + Playlist
+                </button>
+                <button class="btn btn-sm btn-outline-warning" @click="toggleFav" :title="tab.fav ? 'Remove from Favorites' : 'Save to Favorites'">
+                    <font-awesome-icon :icon='[tab.fav ? "fas" : "far", "star"]' />
+                    {{ tab.fav ? "Saved" : "Save" }}
+                </button>
+            </div>
+        </div>
         <div class="key-signature badge bg-secondary" v-if="keySignature && setting.showKeySignature">
             {{ keySignature }}
         </div>
         <div ref="bassTabContainer" v-pre></div>
 
+        <!-- Quick Add YouTube Modal -->
+        <div v-if="showYoutubeModal" class="yt-modal-backdrop" @click.self="showYoutubeModal = false">
+            <div class="yt-modal-card">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                    <h5 class="mb-0">Add YouTube Video</h5>
+                    <font-awesome-icon :icon='["fas", "xmark"]' class="close-btn" @click="showYoutubeModal = false" />
+                </div>
+                <YoutubeSearch
+                    :initial-query="[tab.artist, tab.title].filter(Boolean).join(' ')"
+                    action-label="Use"
+                    @select="selectQuickYoutube"
+                    class="mb-3"
+                />
+                <p class="text-secondary small mb-2">Or paste a YouTube URL directly:</p>
+                <input
+                    v-model="quickYoutubeUrl"
+                    type="text"
+                    class="form-control mb-3"
+                    placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
+                    @keyup.enter="quickAddYoutube()"
+                />
+                <div class="d-flex justify-content-end gap-2">
+                    <button class="btn btn-secondary" @click="showYoutubeModal = false">Cancel</button>
+                    <button class="btn btn-primary" @click="quickAddYoutube()" :disabled="addingYoutube || !quickYoutubeUrl.trim()">
+                        {{ addingYoutube ? "Saving..." : "Save & Play" }}
+                    </button>
+                </div>
+            </div>
+        </div>
+
         <!-- Just add a margin, don't let youtube player overlay the tab -->
-        <div :class='{ "yt-margin": currentAudio.startsWith(`youtube-`) }'></div>
+        <div :class='{ "yt-margin": currentAudio.startsWith(`youtube-`) && youtubeLayout === "pip" }'></div>
 
         <div class="toolbar" :class='{ "auto-hide": setting.toolbarAutoHide }'>
             <div class="scroll">
@@ -1899,8 +2033,8 @@ export default defineComponent({
                     <div class="name">Embedded Backing Track</div>
                 </div>
 
-                <div class="audio item" @click="audioYoutube(youtube.videoID)" v-for="youtube in youtubeList" :key="youtube.id" :class='{ active: currentAudio === "youtube-" + youtube.videoID }'>
-                    <div class="name">Youtube: {{ youtube.videoID }}</div>
+                <div class="audio item" @click="audioYoutube(youtube.videoID)" v-for="youtube in youtubeList" :key="youtube.videoID" :class='{ active: currentAudio === "youtube-" + youtube.videoID }'>
+                    <div class="name">YouTube: {{ youtube.title || youtube.videoID }}</div>
                 </div>
 
                 <div class="audio item" @click="audioFile(audio.filename)" v-for="audio in audioList" :key="audio.filename" :class='{ active: currentAudio === "audio-" + audio.filename }'>
@@ -1917,20 +2051,28 @@ export default defineComponent({
                     <div class="name">No Audio (Mute)</div>
                 </div>
 
-                <div class="ms-4 me-4 mt-3 mb-3" v-if="isLoggedIn">
+                <div class="ms-4 me-4 mt-3 mb-3 d-flex flex-column gap-2" v-if="isLoggedIn">
+                    <button class="btn btn-sm btn-primary" @click="showYoutubeModal = true; closeAllList()">
+                        <font-awesome-icon :icon='["fas", "plus"]' /> Add YouTube Video
+                    </button>
                     <router-link :to="`/tab/${tab.id}/edit/audio`">Add Youtube or Audio File...</router-link>
                 </div>
             </div>
 
             <!-- USE v-show, because youtube player is not vue  -->
-            <div v-show='currentAudio.startsWith("youtube-") || currentAudio.startsWith("audio-")' class="player-container">
+            <div v-show='currentAudio.startsWith("youtube-") || currentAudio.startsWith("audio-")' class="player-container" :class="[`layout-${youtubeLayout}`]">
                 <!-- Simple sync edit -->
                 <div class="sync-offset ps-3 pe-3 p-2" v-if='syncMethod === "simple" && isLoggedIn && setting.showSyncOffset'>
                     Sync Offset: <input type="number" class="form-control" min="-100000" max="100000" step="0.1" v-model="simpleSyncSecond" /> s
                 </div>
 
                 <!-- Youtube Player -->
-                <div v-show='currentAudio.startsWith("youtube-")'>
+                <div v-show='currentAudio.startsWith("youtube-")' class="yt-wrapper">
+                    <div class="yt-layout-bar" v-if='currentAudio.startsWith("youtube-")'>
+                        <button class="btn btn-xs btn-dark" @click="cycleYoutubeLayout" title="Switch YouTube layout (PiP / Split / Audio Only)">
+                            Layout: {{ youtubeLayout.toUpperCase() }}
+                        </button>
+                    </div>
                     <div ref="youtube" class="player"></div>
                 </div>
 
@@ -2212,5 +2354,93 @@ $padding: 20px;
 .key-signature {
     position: absolute;
     margin-left: 30px;
+}
+
+.song-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    padding-top: 8px;
+
+    .song-titles {
+        text-align: center;
+    }
+
+    .header-actions {
+        position: absolute;
+        right: 10px;
+        top: 12px;
+        display: flex;
+        gap: 8px;
+    }
+}
+
+.yt-wrapper {
+    position: relative;
+
+    .yt-layout-bar {
+        display: flex;
+        justify-content: flex-end;
+        background: #181c20;
+        padding: 2px 6px;
+        border-radius: 6px 6px 0 0;
+
+        .btn-xs {
+            font-size: 0.7rem;
+            padding: 1px 6px;
+        }
+    }
+}
+
+.player-container {
+    &.layout-split {
+        position: fixed;
+        top: 56px;
+        right: 16px;
+        bottom: auto;
+        z-index: 950;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    }
+
+    &.layout-minimized {
+        .player {
+            height: 0 !important;
+            width: 0 !important;
+            overflow: hidden;
+            opacity: 0;
+            pointer-events: none;
+        }
+    }
+}
+
+.yt-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.yt-modal-card {
+    background: #212529;
+    color: #f8f9fa;
+    border: 1px solid #3c4248;
+    border-radius: 10px;
+    padding: 20px;
+    width: 100%;
+    max-width: 560px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+
+    .close-btn {
+        cursor: pointer;
+        color: #adb5bd;
+        &:hover {
+            color: #fff;
+        }
+    }
 }
 </style>

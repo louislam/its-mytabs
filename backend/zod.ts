@@ -21,6 +21,7 @@ export const TabInfoSchema = z.object({
     createdAt: z.iso.datetime().default(() => new Date().toISOString()),
     public: isPublic.default(false),
     fav: isFav.default(false),
+    playlists: z.array(z.string()).default([]),
     // When the tab was last opened (ISO date). Not required so existing
     // config.json files parse fine.
     lastAccessAt: z.iso.datetime().optional(),
@@ -46,6 +47,7 @@ const advancedSync = z.string();
 
 export const YoutubeSchema = z.object({
     videoID,
+    title: z.string().optional(),
     syncMethod: syncMethod.default("simple"),
     simpleSync: simpleSync.default(0),
     advancedSync: advancedSync.default(""),
@@ -54,8 +56,16 @@ export type Youtube = z.infer<typeof YoutubeSchema>;
 
 export const YoutubeAddDataSchema = z.object({
     videoID,
+    title: z.string().optional(),
 });
 export type YoutubeData = z.infer<typeof YoutubeAddDataSchema>;
+
+export const YoutubeNewTabSchema = z.object({
+    videoID,
+    title: z.string().min(1).default("YouTube Bass Tab"),
+    artist: z.string().default(""),
+});
+export type YoutubeNewTabData = z.infer<typeof YoutubeNewTabSchema>;
 
 export const SyncRequestSchema = z.object({
     syncMethod,
