@@ -1849,11 +1849,11 @@ export default defineComponent({
         tapToSync() {
             if (this.currentAudio.startsWith("youtube-") && this.youtubePlayer?.getCurrentTime) {
                 const currentSec = this.youtubePlayer.getCurrentTime();
-                this.simpleSyncSecond = parseFloat((-currentSec).toFixed(2));
+                this.simpleSyncSecond = parseFloat(currentSec.toFixed(2));
                 notify({ text: `Sync set to ${this.simpleSyncSecond}s`, type: "success" });
             } else if (this.currentAudio.startsWith("audio-") && this.$refs.audioPlayer) {
                 const currentSec = this.$refs.audioPlayer.currentTime;
-                this.simpleSyncSecond = parseFloat((-currentSec).toFixed(2));
+                this.simpleSyncSecond = parseFloat(currentSec.toFixed(2));
                 notify({ text: `Sync set to ${this.simpleSyncSecond}s`, type: "success" });
             }
         },
