@@ -1,6 +1,7 @@
 <script>
 import { defineComponent } from "vue";
 import { baseURL, checkFetch, convertAlphaTexSyncPoint, generalError } from "../app.js";
+import { extractYoutubeVideoID } from "../util.ts";
 import { notify } from "@kyvg/vue3-notification";
 import Vue3Dropzone from "@jaxtheprime/vue3-dropzone";
 import { supportedAudioFormatCommaString, supportedFormatCommaString } from "../../../backend/common.js";
@@ -105,20 +106,7 @@ export default defineComponent({
         },
         async addYoutube() {
             try {
-                // Validate URL
-                const url = this.youtubeURL;
-
-                const obj = new URL(url);
-
-                if (obj.hostname !== "www.youtube.com" && obj.hostname !== "music.youtube.com") {
-                    throw new Error("Invalid YouTube URL");
-                }
-
-                // Get ?v
-                const videoID = obj.searchParams.get("v");
-                if (!videoID) {
-                    throw new Error("Invalid YouTube URL, no ?v= params?");
-                }
+                const videoID = extractYoutubeVideoID(this.youtubeURL);
 
                 // Send to api (/tab/:id/youtube)
                 const tabID = this.tab.id;

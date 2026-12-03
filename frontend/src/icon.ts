@@ -21,6 +21,8 @@ import {
     faPlus,
     faStar,
     faTrash,
+    faVolumeHigh,
+    faVolumeXmark,
     faXmark,
 } from "@fortawesome/free-solid-svg-icons";
 import { faStar as faStarRegular } from "@fortawesome/free-regular-svg-icons";
@@ -42,6 +44,8 @@ library.add([
     faArrowLeft,
     faPen,
     faTrash,
+    faVolumeHigh,
+    faVolumeXmark,
 ]);
 
 export { FontAwesomeIcon };
