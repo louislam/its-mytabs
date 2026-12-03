@@ -4,17 +4,19 @@ import Vue3Dropzone from "@jaxtheprime/vue3-dropzone";
 import "@jaxtheprime/vue3-dropzone/dist/style.css";
 import { notify } from "@kyvg/vue3-notification";
 import { baseURL } from "../app.js";
+import OnlineTabSearch from "../components/OnlineTabSearch.vue";
 import { supportedFormatCommaString } from "../../../backend/common.js";
 
 const alphaTab = await import("@coderline/alphatab");
 
 export default defineComponent({
-    components: { Vue3Dropzone },
+    components: { Vue3Dropzone, OnlineTabSearch },
     data() {
         return {
             files: [],
             supportedFormatCommaString,
             isUploading: false,
+            isImportingOnlineTab: false,
         };
     },
     methods: {
@@ -102,6 +104,35 @@ export default defineComponent({
                 this.isUploading = false;
             }
         },
+
+        async selectOnlineTab(item) {
+            this.isImportingOnlineTab = true;
+            try {
+                const res = await fetch(baseURL + "/api/new-tab/gprotab", {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        path: item.path,
+                        title: item.title,
+                        artist: item.artist,
+                    }),
+                });
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.msg || "Failed to import tab");
+                }
+                const data = await res.json();
+                notify({ text: `Tab "${item.title}" saved to your library!`, type: "success" });
+                if (data.id) {
+                    this.$router.push(`/tab/${data.id}`);
+                }
+            } catch (e) {
+                notify({ text: e.message || "Error importing tab", type: "error" });
+            } finally {
+                this.isImportingOnlineTab = false;
+            }
+        },
     },
 });
 </script>
@@ -128,6 +159,14 @@ export default defineComponent({
         >
             {{ isUploading ? "Uploading..." : "Upload" }}
         </button>
+
+        <div class="card bg-dark border-secondary mt-4 p-3">
+            <h5 class="mb-2">Search Guitar Pro Tabs Online</h5>
+            <p class="text-secondary small mb-3">
+                Search free Guitar Pro tabs and save them directly to your library.
+            </p>
+            <OnlineTabSearch action-label="Save & Play" :busy="isImportingOnlineTab" @select="selectOnlineTab" />
+        </div>
 
         <ul class="mt-3">
             <li>

@@ -76,13 +76,66 @@ const pool = new Piscina({
 // Progress messages posted by the worker are surfaced here.
 pool.on("message", (msg: SeparateWorkerMessage) => {
     if (msg.type === "progress") {
-        handleProgress(msg);
+        if (externalProgressListener) {
+            externalProgressListener(msg);
+        } else {
+            handleProgress(msg);
+        }
     }
 });
 
 /** Whether a separation job is currently running (not done/error). */
 export function isSeparateBusy(): boolean {
+    if (externalBusy) {
+        return true;
+    }
     return currentJob !== null && currentJob.phase !== "done" && currentJob.phase !== "error";
+}
+
+export interface ExternalSeparateProgress {
+    phase: SeparatePhase;
+    current: number;
+    total: number;
+    etaMs: number;
+    message: string;
+}
+
+let externalBusy = false;
+let externalProgressListener: ((msg: ExternalSeparateProgress) => void) | null = null;
+
+/**
+ * Isolate only the bass stem of `sourcePath` with Demucs into `outputDir`
+ * (used by the AI bass tab generator). Downloads the model/runtime on first use.
+ * Resolves with the absolute path of the written `<name>_bass.ogg` file.
+ */
+export async function separateBassStem(
+    sourcePath: string,
+    outputDir: string,
+    onProgress: (p: ExternalSeparateProgress) => void,
+): Promise<string> {
+    if (isSeparateBusy()) {
+        throw new Error("Another audio separation task is already running. Please wait for it to finish.");
+    }
+    externalBusy = true;
+    externalProgressListener = onProgress;
+    try {
+        const request: SeparateWorkerRequest = {
+            type: "separate",
+            sourcePath,
+            tabID: "",
+            downloadModel: true,
+            outputDir,
+            stems: ["bass"],
+        };
+        const result = await pool.run(request) as Record<string, string>;
+        if (!result?.bass) {
+            throw new Error("Bass separation finished without producing a bass stem");
+        }
+        return result.bass;
+    } finally {
+        externalBusy = false;
+        externalProgressListener = null;
+    }
 }
 
 /** Current job snapshot (also returned after the job finished, until a new job starts). */

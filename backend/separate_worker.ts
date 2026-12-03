@@ -21,6 +21,10 @@ export interface SeparateWorkerRequest {
     stem?: StemType;
     /** Output path for the muted mix (only when type === "mute"). */
     outputPath?: string;
+    /** Override output directory for separated stems (defaults to the tab folder). */
+    outputDir?: string;
+    /** Override which stems to write (defaults to bass/drums/guitar). */
+    stems?: StemType[];
 }
 
 interface SeparateWorkerProgressBase {
@@ -130,9 +134,10 @@ async function separateWorker(
     postProgress: (msg: SeparateWorkerProgressBase) => void,
 ): Promise<Record<string, string>> {
     const { sourcePath, tabID } = request;
-    const outputDir = path.join(tabDir, tabID);
+    const outputDir = request.outputDir ?? path.join(tabDir, tabID);
+    const stems: StemType[] = request.stems && request.stems.length > 0 ? request.stems : ["bass", "drums", "guitar"];
     let result: Record<string, string> | null = null;
-    for await (const p of split(sourcePath, outputDir, ["bass", "drums", "guitar"])) {
+    for await (const p of split(sourcePath, outputDir, stems)) {
         if (p.phase === "done" && p.result) {
             result = p.result;
         } else {

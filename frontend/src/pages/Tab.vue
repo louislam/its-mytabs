@@ -21,6 +21,7 @@ import { isLoggedIn } from "../auth-client.js";
 import { getKeySignature } from "../util.ts";
 import { countIn } from "../count-in.ts";
 import { setupSelection } from "../selection.ts";
+import TabSearchModal from "../components/TabSearchModal.vue";
 
 const alphaTab = await import("@coderline/alphatab");
 const { ScrollMode, StaveProfile } = alphaTab;
@@ -46,7 +47,7 @@ export default defineComponent({
 
     youtubePlayer: null,
 
-    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown },
+    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown, TabSearchModal },
     emits: ["setFixedHeader"],
     data() {
         return {
@@ -114,6 +115,11 @@ export default defineComponent({
             simpleSyncSecond: -1,
             toolbarAutoHide: false,
             isInitializingAudio: false, // Flag to prevent sync point clearing during audio init
+            showTabSearchModal: false,
+            aiTuning: "standard4",
+            aiGenerating: false,
+            aiJob: null,
+            aiPollTimer: null,
         };
     },
     computed: {
@@ -432,6 +438,10 @@ export default defineComponent({
     beforeUnmount() {
         console.log("Before unmount");
         this.destroyContainer();
+        if (this.aiPollTimer) {
+            clearInterval(this.aiPollTimer);
+            this.aiPollTimer = null;
+        }
         window.removeEventListener("keydown", this.keyEvents);
         window.removeEventListener("pointerdown", this.keepAudioDeviceAwake);
         this.closeKeepAwakeContext();
@@ -1605,6 +1615,81 @@ export default defineComponent({
          * this.selectedTrack must be set before calling this function.
          * @returns {boolean}
          */
+        async generateAiBassTab() {
+            if (this.aiGenerating) {
+                return;
+            }
+            const activeYt = this.currentAudio.startsWith("youtube-")
+                ? this.currentAudio.substring(8)
+                : this.youtubeList?.[0]?.videoID;
+            const activeAudio = this.currentAudio.startsWith("audio-")
+                ? this.currentAudio.substring(6)
+                : undefined;
+
+            if (!activeYt && !activeAudio && (!this.audioList || this.audioList.length === 0)) {
+                notify({ text: "Link a YouTube video or upload audio first to generate an AI bass tab.", type: "error" });
+                return;
+            }
+
+            this.aiGenerating = true;
+            this.aiJob = { phase: "starting", progress: 5, message: "Starting AI Bass Tab Generator..." };
+
+            try {
+                const res = await fetch(baseURL + `/api/tab/${this.tabID}/generate-ai-tab`, {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        videoID: activeAudio ? undefined : activeYt,
+                        audioFilename: activeAudio,
+                        tuning: this.aiTuning,
+                    }),
+                });
+                await checkFetch(res);
+                const data = await res.json();
+                if (data.job) {
+                    this.aiJob = data.job;
+                }
+                this.startAiPolling();
+            } catch (e) {
+                this.aiGenerating = false;
+                this.aiJob = null;
+                generalError(e);
+            }
+        },
+
+        startAiPolling() {
+            if (this.aiPollTimer) {
+                clearInterval(this.aiPollTimer);
+            }
+            this.aiPollTimer = window.setInterval(async () => {
+                try {
+                    const res = await fetch(baseURL + "/api/ai-tab/status", { credentials: "include" });
+                    const data = await res.json();
+                    const job = data.job;
+                    if (!job || String(job.tabID) !== String(this.tabID)) {
+                        return;
+                    }
+                    this.aiJob = job;
+
+                    if (job.phase === "done") {
+                        clearInterval(this.aiPollTimer);
+                        this.aiPollTimer = null;
+                        this.aiGenerating = false;
+                        notify({ text: job.message || "AI bass tab generated!", type: "success" });
+                        await this.load(0);
+                    } else if (job.phase === "error") {
+                        clearInterval(this.aiPollTimer);
+                        this.aiPollTimer = null;
+                        this.aiGenerating = false;
+                        notify({ text: job.error || job.message || "AI tab generation failed", type: "error" });
+                    }
+                } catch {
+                    // ignore transient errors
+                }
+            }, 1200);
+        },
+
         isDrum() {
             if (!this.api || !this.api.score || !this.api.score.tracks) {
                 return false;
@@ -1807,12 +1892,53 @@ export default defineComponent({
 
 <template>
     <div class="main" :class='{ "light": this.setting.scoreColor === "light" }'>
-        <h1>{{ tab.title }}</h1>
-        <h2>{{ tab.artist }}</h2>
+        <div class="song-header">
+            <div class="song-titles">
+                <h1>{{ tab.title }}</h1>
+                <h2>{{ tab.artist }}</h2>
+            </div>
+            <div class="header-actions" v-if="isLoggedIn">
+                <div v-if="youtubeList.length > 0 || audioList.length > 0" class="input-group input-group-sm">
+                    <select v-model="aiTuning" class="form-select form-select-sm bg-dark text-light border-success" title="Target tuning for AI bass tab">
+                        <option value="standard4">4-str E-A-D-G</option>
+                        <option value="dropd">4-str Drop D</option>
+                        <option value="eb4">4-str Eb</option>
+                        <option value="standard5">5-str B-E-A-D-G</option>
+                    </select>
+                    <button class="btn btn-sm btn-success" @click="generateAiBassTab" :disabled="aiGenerating">
+                        {{ aiGenerating ? "Generating AI..." : "Generate AI Bass Tab" }}
+                    </button>
+                </div>
+                <button class="btn btn-sm btn-outline-info" @click="showTabSearchModal = true">
+                    <font-awesome-icon :icon='["fas", "magnifying-glass"]' />
+                    Find Tab
+                </button>
+            </div>
+        </div>
+
+        <div v-if="aiGenerating && aiJob" class="ai-progress-banner">
+            <div class="d-flex justify-content-between small mb-1">
+                <span><strong>AI Bass Tab Generator:</strong> {{ aiJob.message }}</span>
+                <span>{{ aiJob.progress }}%</span>
+            </div>
+            <div class="progress" style="height: 8px;">
+                <div class="progress-bar progress-bar-striped progress-bar-animated bg-success" role="progressbar" :style="{ width: `${aiJob.progress}%` }"></div>
+            </div>
+        </div>
+
         <div class="key-signature badge bg-secondary" v-if="keySignature && setting.showKeySignature">
             {{ keySignature }}
         </div>
         <div ref="bassTabContainer" v-pre></div>
+
+        <TabSearchModal
+            v-if="showTabSearchModal"
+            :tab-id="tab.id"
+            :title="tab.title || ''"
+            :artist="tab.artist || ''"
+            @close="showTabSearchModal = false"
+            @replaced="load(selectedTrack)"
+        />
 
         <!-- Just add a margin, don't let youtube player overlay the tab -->
         <div :class='{ "yt-margin": currentAudio.startsWith(`youtube-`) }'></div>
@@ -2212,5 +2338,34 @@ $padding: 20px;
 .key-signature {
     position: absolute;
     margin-left: 30px;
+}
+
+.song-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    padding-top: 8px;
+
+    .song-titles {
+        text-align: center;
+    }
+
+    .header-actions {
+        position: absolute;
+        right: 10px;
+        top: 12px;
+        display: flex;
+        gap: 8px;
+    }
+}
+
+.ai-progress-banner {
+    background: #1b2420;
+    border: 1px solid #2b6a48;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin: 10px 0;
+    color: #d1f2e0;
 }
 </style>

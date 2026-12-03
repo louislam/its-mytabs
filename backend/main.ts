@@ -38,6 +38,8 @@ import "@std/dotenv/load";
 import { socketIO } from "./socket.ts";
 import * as cheerio from "cheerio";
 import { getSeparateJob, isModelInstalled, isOrtInstalled, isSeparateBusy, startMute, startSeparate } from "./separate.ts";
+import { downloadOnlineTab, searchOnlineTabs } from "./tab_search.ts";
+import { getAiTabJob, isAiTabBusy, startAiBassTab } from "./ai_tab.ts";
 
 let httpServer: ServerType;
 
@@ -367,6 +369,51 @@ export async function main() {
         }
     });
 
+    // Replace Tab File from a direct URL (.gp, .gp5, .gpx, .musicxml, etc.)
+    app.post("/api/tab/:id/replace-url", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            const tab = await getTab(id);
+
+            const body = await c.req.json();
+            const rawUrl = String(body?.url || "").trim();
+            if (!rawUrl) {
+                throw new Error("URL is required");
+            }
+            const parsedUrl = new URL(rawUrl);
+            if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+                throw new Error("Only HTTP/HTTPS URLs are supported");
+            }
+
+            const res = await fetch(parsedUrl.toString(), {
+                signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) {
+                throw new Error(`Failed to download tab (HTTP ${res.status})`);
+            }
+
+            const pathName = parsedUrl.pathname.split("/").pop() || "tab.gp";
+            const ext = pathName.split(".").pop()?.toLowerCase() || "";
+            if (!supportedFormatList.includes(ext)) {
+                throw new Error("Unsupported file format in URL: " + (ext || "unknown"));
+            }
+
+            const arrayBuffer = await res.arrayBuffer();
+            if (arrayBuffer.byteLength === 0) {
+                throw new Error("Downloaded file is empty");
+            }
+
+            await replaceTab(tab, new Uint8Array(arrayBuffer), ext, pathName);
+
+            return c.json({
+                ok: true,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
     // Delete Tab
     app.delete("/api/tab/:id", async (c) => {
         try {
@@ -627,6 +674,96 @@ export async function main() {
             return c.body(file.readable, 200, {
                 ...baseHeaders,
                 "Content-Length": String(size),
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // AI Bass Tab Generator (/api/tab/:id/generate-ai-tab)
+    app.post("/api/tab/:id/generate-ai-tab", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            await checkTabExists(id);
+
+            const body = await c.req.json().catch(() => ({}));
+            const videoID = typeof body?.videoID === "string" && body.videoID.trim() ? body.videoID.trim() : undefined;
+            const audioFilename = typeof body?.audioFilename === "string" && body.audioFilename.trim() ? body.audioFilename.trim() : undefined;
+            const tuning = typeof body?.tuning === "string" && body.tuning.trim() ? body.tuning.trim() : "standard4";
+
+            const job = startAiBassTab(id, videoID, audioFilename, tuning);
+            return c.json({
+                ok: true,
+                job,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // AI Bass Tab Generator Status
+    app.get("/api/ai-tab/status", async (c) => {
+        try {
+            await checkLogin(c);
+            return c.json({
+                ok: true,
+                busy: isAiTabBusy(),
+                job: getAiTabJob(),
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Search online Guitar Pro tabs (/api/tabs/search-online?q=...)
+    app.get("/api/tabs/search-online", async (c) => {
+        try {
+            await checkLogin(c);
+            const q = c.req.query("q") || "";
+            const results = await searchOnlineTabs(q);
+            return c.json({
+                ok: true,
+                results,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Create a new tab directly from an online Guitar Pro search result
+    app.post("/api/new-tab/gprotab", async (c) => {
+        try {
+            await checkLogin(c);
+            const body = await c.req.json();
+            const tabPath = String(body?.path || "").trim();
+            const { bytes, ext, filename } = await downloadOnlineTab(tabPath);
+            const title = String(body?.title || "").trim() || filename.replace(/\.[^.]+$/, "");
+            const artist = String(body?.artist || "").trim();
+
+            const id = await createTab(bytes, ext, title, artist, filename);
+            return c.json({
+                ok: true,
+                id,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Replace an existing song's tab file from an online Guitar Pro search result
+    app.post("/api/tab/:id/import-gprotab", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            const tab = await getTab(id);
+            const body = await c.req.json();
+            const tabPath = String(body?.path || "").trim();
+            const { bytes, ext, filename } = await downloadOnlineTab(tabPath);
+
+            await replaceTab(tab, bytes, ext, filename);
+            return c.json({
+                ok: true,
             });
         } catch (e) {
             return generalError(c, e);
