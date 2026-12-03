@@ -18,9 +18,12 @@ import { BDropdown, BDropdownDivider, BDropdownItem } from "bootstrap-vue-next";
 import { notify } from "@kyvg/vue3-notification";
 import { FontAwesomeIcon } from "@fortawesome/vue-fontawesome";
 import { isLoggedIn } from "../auth-client.js";
-import { getKeySignature } from "../util.ts";
+import { getKeySignature, midiToNoteLetter, midiToNoteName } from "../util.ts";
 import { countIn } from "../count-in.ts";
 import { setupSelection } from "../selection.ts";
+import BassFretboard from "../components/BassFretboard.vue";
+import BassTunerModal from "../components/BassTunerModal.vue";
+import { AudioBassEQ, BassSynthGuide } from "../audio-mixer.ts";
 
 const alphaTab = await import("@coderline/alphatab");
 const { ScrollMode, StaveProfile } = alphaTab;
@@ -46,7 +49,11 @@ export default defineComponent({
 
     youtubePlayer: null,
 
-    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown },
+    bassSynthGuide: null,
+
+    audioBassEQ: null,
+
+    components: { FontAwesomeIcon, BDropdownDivider, BDropdownItem, BDropdown, BassFretboard, BassTunerModal },
     emits: ["setFixedHeader"],
     data() {
         return {
@@ -84,9 +91,10 @@ export default defineComponent({
             keepAwakeContext: null,
 
             keyEvents: (e) => {
-                // Do not handle these tagName, because the only input is sync point, it is weird when play space to test the sync point
-                // It will type a space in the input instead of playing the music
-                // element.tagName === "INPUT" || element.tagName === "TEXTAREA" || element.isContentEditable
+                const tag = e.target?.tagName;
+                if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) {
+                    return;
+                }
 
                 if (e.code === "Space") {
                     e.preventDefault();
@@ -108,12 +116,46 @@ export default defineComponent({
                 } else if (e.code === "KeyS") {
                     e.preventDefault();
                     this.playFromFirstBarContainingNotes(-2);
+                } else if (e.key === "+" || e.key === "=") {
+                    e.preventDefault();
+                    this.bassVolume = Math.min(150, Number(this.bassVolume) + 10);
+                } else if (e.key === "-") {
+                    e.preventDefault();
+                    this.bassVolume = Math.max(0, Number(this.bassVolume) - 10);
+                } else if (e.key === "[") {
+                    e.preventDefault();
+                    this.speed = Math.max(25, Number(this.speed) - 5);
+                } else if (e.key === "]") {
+                    e.preventDefault();
+                    this.speed = Math.min(150, Number(this.speed) + 5);
+                } else if (e.code === "KeyF") {
+                    e.preventDefault();
+                    this.showFretboard = !this.showFretboard;
+                } else if (e.code === "KeyT") {
+                    e.preventDefault();
+                    this.tapToSync();
                 }
             },
             setting: {},
             simpleSyncSecond: -1,
             toolbarAutoHide: false,
             isInitializingAudio: false, // Flag to prevent sync point clearing during audio init
+
+            // Live Fretboard, Bass Mixer & Practice Controls
+            bassVolume: 100,
+            lastBassVolume: 100,
+            youtubeVolume: 100,
+            showFretboard: true,
+            showTunerModal: false,
+            progressiveLoop: false,
+            youtubePastScoreEnd: false,
+            explicitPause: false,
+            activeNotes: [],
+            nextNotes: [],
+            currentBarNumber: 1,
+            totalBars: 1,
+            currentTempo: 120,
+            trackTunings: [43, 38, 33, 28],
         };
     },
     computed: {
@@ -229,7 +271,9 @@ export default defineComponent({
             } else {
                 countIn.cancel();
                 this.isCountingIn = false;
+                this.explicitPause = true;
                 this.api.pause();
+                this.explicitPause = false;
                 releaseWakeLock();
             }
 
@@ -355,6 +399,28 @@ export default defineComponent({
             }
 
             this.setConfig("audio", this.currentAudio);
+            this.applyBassVolume();
+        },
+
+        bassVolume(val) {
+            const num = Math.max(0, Math.min(150, Number(val) || 0));
+            if (num !== val) {
+                this.bassVolume = num;
+            }
+            this.setConfig("bassVolume", num);
+            this.applyBassVolume();
+        },
+
+        youtubeVolume(val) {
+            const num = Math.max(0, Math.min(100, Number(val) || 0));
+            this.setConfig("youtubeVolume", num);
+            if (this.youtubePlayer?.setVolume) {
+                this.youtubePlayer.setVolume(num);
+            }
+        },
+
+        showFretboard(val) {
+            this.setConfig("showFretboard", val);
         },
     },
 
@@ -364,6 +430,11 @@ export default defineComponent({
         this.setting = getSetting();
         this.toolbarHidden = this.setting.toolbarAutoHide;
         this.tabID = this.$route.params.id;
+        this.bassSynthGuide = new BassSynthGuide();
+        this.audioBassEQ = new AudioBassEQ();
+        this.bassVolume = this.getConfig("bassVolume", 100);
+        this.youtubeVolume = this.getConfig("youtubeVolume", 100);
+        this.showFretboard = this.getConfig("showFretboard", true);
         const urlParams = new URLSearchParams(window.location.search);
 
         try {
@@ -432,6 +503,8 @@ export default defineComponent({
     beforeUnmount() {
         console.log("Before unmount");
         this.destroyContainer();
+        this.bassSynthGuide?.dispose();
+        this.audioBassEQ?.dispose();
         window.removeEventListener("keydown", this.keyEvents);
         window.removeEventListener("pointerdown", this.keepAudioDeviceAwake);
         this.closeKeepAwakeContext();
@@ -912,6 +985,34 @@ export default defineComponent({
                     if (this.playing && this.enableCountIn) {
                         this.startPlayback();
                     }
+
+                    this.updateFretboardFromBeat(beat);
+                });
+
+                this.api.activeBeatsChanged.on((args) => {
+                    const beats = args?.activeBeats || [];
+                    if (!beats.length) {
+                        return;
+                    }
+                    const trackBeat = beats.find((b) => b.voice?.bar?.staff?.track?.index === this.selectedTrack) || beats[0];
+                    this.updateFretboardFromBeat(trackBeat);
+
+                    if (
+                        this.playing &&
+                        (this.currentAudio.startsWith("youtube-") || this.currentAudio === "none") &&
+                        this.bassVolume > 0 &&
+                        this.bassSynthGuide
+                    ) {
+                        const midiNotes = (trackBeat.notes || [])
+                            .filter((n) => !n.isDead && !n.isTieDestination)
+                            .map((n) => this.getNoteMidi(n))
+                            .filter((m) => m > 0);
+                        if (midiNotes.length > 0) {
+                            const bpm = Math.max(30, this.currentTempo * (this.speed / 100));
+                            const durSec = (60 / bpm) * 0.9;
+                            this.bassSynthGuide.playNotes(midiNotes, durSec);
+                        }
+                    }
                 });
 
                 // iOS 16.4+: Enable audio playback even when silent switch is ON
@@ -1003,6 +1104,10 @@ export default defineComponent({
                     this.selectedTrack = trackID;
 
                     this.enableBackingTrack = this.hasBackingTrack();
+                    this.totalBars = score.masterBars?.length ?? 1;
+                    this.currentTempo = score.tempo ?? 120;
+                    this.updateTrackTunings(trackID);
+                    this.applyBassVolume();
 
                     this.ready = true;
                     resolve(trackID);
@@ -1010,15 +1115,31 @@ export default defineComponent({
 
                 this.api.playerFinished.on(() => {
                     if (!this.isLooping) {
-                        this.playing = false;
-                    } else if (this.enableCountIn) {
-                        // Looping a highlighted range wraps back to its start and
-                        // keeps playing; count in again before the next iteration.
-                        const range = this.api.playbackRange;
-                        if (range) {
-                            this.api.tickPosition = range.startTick;
+                        if (
+                            this.currentAudio.startsWith("youtube-") &&
+                            !this.playbackRange &&
+                            this.youtubePlayer?.getPlayerState?.() === YT.PlayerState.PLAYING
+                        ) {
+                            const dur = this.youtubePlayer.getDuration?.() || 0;
+                            const cur = this.youtubePlayer.getCurrentTime?.() || 0;
+                            if (dur > 0 && cur < dur - 2) {
+                                this.youtubePastScoreEnd = true;
+                                return;
+                            }
                         }
-                        this.startPlayback();
+                        this.playing = false;
+                        this.bassSynthGuide?.stopAll();
+                    } else {
+                        if (this.progressiveLoop && this.speed < 100) {
+                            this.speed = Math.min(100, Number(this.speed) + 5);
+                        }
+                        if (this.enableCountIn) {
+                            const range = this.api.playbackRange;
+                            if (range) {
+                                this.api.tickPosition = range.startTick;
+                            }
+                            this.startPlayback();
+                        }
                     }
                 });
             });
@@ -1339,6 +1460,8 @@ export default defineComponent({
             audioPlayer.src = path;
             audioPlayer.load();
             audioPlayer.playbackRate = this.api.playbackSpeed;
+            this.audioBassEQ?.attach(audioPlayer);
+            this.audioBassEQ?.setBassLevel(this.bassVolume / 100);
 
             // Switching in an external audio element resets it to position 0,
             // which drags the cursor to the first bar. If a playback range is
@@ -1481,14 +1604,27 @@ export default defineComponent({
                         //
                         switch (e.data) {
                             case YT.PlayerState.PLAYING:
+                                window.clearInterval(currentTimeInterval);
                                 currentTimeInterval = window.setInterval(() => {
-                                    this.api?.player?.output?.updatePosition?.(player.getCurrentTime() * 1000);
+                                    const curMs = player.getCurrentTime() * 1000;
+                                    const endMs = this.api?.player?.endTime || 0;
+                                    if (this.youtubePastScoreEnd) {
+                                        if (endMs > 0 && curMs < endMs - 500) {
+                                            this.youtubePastScoreEnd = false;
+                                        } else {
+                                            return;
+                                        }
+                                    }
+                                    this.api?.player?.output?.updatePosition?.(curMs);
                                 }, 50);
                                 this.playing = true;
-                                this.api?.play();
+                                if (!this.youtubePastScoreEnd) {
+                                    this.api?.play();
+                                }
                                 break;
                             case YT.PlayerState.ENDED:
                                 window.clearInterval(currentTimeInterval);
+                                this.youtubePastScoreEnd = false;
                                 this.playing = false;
                                 this.api?.stop();
                                 break;
@@ -1517,6 +1653,7 @@ export default defineComponent({
 
             await youtubePlayerReady.promise;
             console.log("YouTube Player ready");
+            player.setVolume(this.youtubeVolume);
 
             let initialSeek = -1;
             const alphaTabYoutubeHandler = {
@@ -1537,7 +1674,11 @@ export default defineComponent({
                 set masterVolume(value) {
                     player.setVolume(value * 100);
                 },
-                seekTo(time) {
+                seekTo: (time) => {
+                    if (this.youtubePastScoreEnd && time === 0 && !this.explicitPause) {
+                        return;
+                    }
+                    this.youtubePastScoreEnd = false;
                     if (
                         player.getPlayerState() !== YT.PlayerState.PAUSED &&
                         player.getPlayerState() !== YT.PlayerState.PLAYING
@@ -1554,7 +1695,18 @@ export default defineComponent({
                         initialSeek = -1;
                     }
                 },
-                pause() {
+                pause: () => {
+                    if (
+                        !this.explicitPause &&
+                        !this.playbackRange &&
+                        player.getPlayerState() === YT.PlayerState.PLAYING
+                    ) {
+                        const dur = player.getDuration?.() || 0;
+                        const cur = player.getCurrentTime?.() || 0;
+                        if (dur > 0 && cur < dur - 2) {
+                            return;
+                        }
+                    }
                     player.pauseVideo();
                 },
             };
@@ -1605,6 +1757,107 @@ export default defineComponent({
          * this.selectedTrack must be set before calling this function.
          * @returns {boolean}
          */
+        getNoteMidi(note) {
+            if (typeof note.realValue === "number" && note.realValue > 0) {
+                return note.realValue;
+            }
+            const tunings = this.trackTunings;
+            const idx = tunings.length - note.string;
+            const openMidi = tunings[idx] ?? 28;
+            return openMidi + (note.fret || 0);
+        },
+
+        updateTrackTunings(trackID) {
+            const track = this.api?.score?.tracks?.[trackID];
+            const tunings = track?.staves?.[0]?.stringTuning?.tunings;
+            if (Array.isArray(tunings) && tunings.length > 0) {
+                this.trackTunings = [...tunings];
+            } else {
+                this.trackTunings = [43, 38, 33, 28];
+            }
+        },
+
+        mapBeatToFretboardNotes(beat) {
+            if (!beat || !beat.notes || beat.notes.length === 0) {
+                return [];
+            }
+            return beat.notes.map((n) => {
+                const midi = this.getNoteMidi(n);
+                return {
+                    string: n.string,
+                    fret: n.fret,
+                    midi,
+                    noteName: midiToNoteName(midi),
+                    noteLetter: midiToNoteLetter(midi),
+                    isDead: !!n.isDead,
+                    isGhost: !!n.isGhost,
+                };
+            });
+        },
+
+        updateFretboardFromBeat(beat) {
+            if (!beat) {
+                return;
+            }
+            this.activeNotes = this.mapBeatToFretboardNotes(beat);
+
+            let next = beat.nextBeat;
+            let guard = 0;
+            while (next && (!next.notes || next.notes.length === 0) && guard < 16) {
+                next = next.nextBeat;
+                guard++;
+            }
+            this.nextNotes = this.mapBeatToFretboardNotes(next);
+
+            if (beat.voice?.bar) {
+                this.currentBarNumber = (beat.voice.bar.index ?? 0) + 1;
+            }
+            const bar = beat.voice?.bar?.masterBar;
+            if (bar?.tempoAutomations?.length > 0) {
+                this.currentTempo = bar.tempoAutomations[0].tempo;
+            }
+        },
+
+        applyBassVolume() {
+            const level = Math.max(0, Math.min(1.5, (Number(this.bassVolume) || 0) / 100));
+
+            if (this.bassSynthGuide) {
+                this.bassSynthGuide.setVolume(level);
+            }
+
+            if (this.currentAudio === "synth" && this.api?.score?.tracks) {
+                const bassTrack =
+                    findPreferredTrack(this.api.score.tracks, "bass") ||
+                    this.api.score.tracks[this.selectedTrack];
+                if (bassTrack) {
+                    this.api.changeTrackVolume([bassTrack], level);
+                }
+            } else if (this.currentAudio.startsWith("audio-")) {
+                this.audioBassEQ?.setBassLevel(level);
+            }
+        },
+
+        toggleBassMute() {
+            if (this.bassVolume > 0) {
+                this.lastBassVolume = this.bassVolume;
+                this.bassVolume = 0;
+            } else {
+                this.bassVolume = this.lastBassVolume > 0 ? this.lastBassVolume : 100;
+            }
+        },
+
+        tapToSync() {
+            if (this.currentAudio.startsWith("youtube-") && this.youtubePlayer?.getCurrentTime) {
+                const currentSec = this.youtubePlayer.getCurrentTime();
+                this.simpleSyncSecond = parseFloat(currentSec.toFixed(2));
+                notify({ text: `Sync set to ${this.simpleSyncSecond}s`, type: "success" });
+            } else if (this.currentAudio.startsWith("audio-") && this.$refs.audioPlayer) {
+                const currentSec = this.$refs.audioPlayer.currentTime;
+                this.simpleSyncSecond = parseFloat(currentSec.toFixed(2));
+                notify({ text: `Sync set to ${this.simpleSyncSecond}s`, type: "success" });
+            }
+        },
+
         isDrum() {
             if (!this.api || !this.api.score || !this.api.score.tracks) {
                 return false;
@@ -1631,6 +1884,8 @@ export default defineComponent({
                 this.api.renderTracks([this.api.score.tracks[trackID]]);
                 this.setConfig("trackID", trackID);
             }
+            this.updateTrackTunings(trackID);
+            this.applyBassVolume();
 
             // A practice range is tied to the previous instrument's bars, so it
             // must not carry over to the newly selected track.
@@ -1812,7 +2067,20 @@ export default defineComponent({
         <div class="key-signature badge bg-secondary" v-if="keySignature && setting.showKeySignature">
             {{ keySignature }}
         </div>
+
+        <BassFretboard
+            v-if="showFretboard && !isDrum()"
+            :tunings="trackTunings"
+            :active-notes="activeNotes"
+            :next-notes="nextNotes"
+            :current-bar="currentBarNumber"
+            :total-bars="totalBars"
+            :tempo="currentTempo"
+        />
+
         <div ref="bassTabContainer" v-pre></div>
+
+        <BassTunerModal v-if="showTunerModal" @close="showTunerModal = false" />
 
         <!-- Just add a margin, don't let youtube player overlay the tab -->
         <div :class='{ "yt-margin": currentAudio.startsWith(`youtube-`) }'></div>
@@ -1851,6 +2119,15 @@ export default defineComponent({
                     <font-awesome-icon :icon='["fas", "check"]' v-if="isLooping" />
                     Loop
                 </button>
+                <button
+                    v-if="isLooping"
+                    class="btn btn-outline-info btn-sm"
+                    @click="progressiveLoop = !progressiveLoop"
+                    :class="{ active: progressiveLoop }"
+                    title="Increase speed +5% after each loop"
+                >
+                    +5%/loop
+                </button>
                 <button class="btn btn-secondary" @click="countIn()" :class='{ active: enableCountIn }'>
                     <font-awesome-icon :icon='["fas", "check"]' v-if="enableCountIn" />
                     Count in
@@ -1860,8 +2137,34 @@ export default defineComponent({
                     Metronome
                 </button>
 
-                <div class="select-percentage">
-                    Speed: <input type="number" class="form-control" min="0" max="1000" step="1" v-model="speed" /> (%)
+                <div class="bass-volume-control" title="Adjust Bass Volume (Synth / Guide / EQ)">
+                    <button class="btn btn-sm btn-outline-secondary" @click="toggleBassMute" :title="bassVolume === 0 ? 'Unmute Bass' : 'Mute Bass'">
+                        <font-awesome-icon :icon='["fas", bassVolume === 0 ? "volume-xmark" : "volume-high"]' />
+                    </button>
+                    <span class="vol-label">Bass</span>
+                    <input type="range" class="form-range vol-slider" min="0" max="150" step="5" v-model.number="bassVolume" />
+                    <span class="vol-pct">{{ bassVolume }}%</span>
+                </div>
+
+                <div v-if='currentAudio.startsWith("youtube-")' class="bass-volume-control" title="YouTube Volume">
+                    <span class="vol-label">YT</span>
+                    <input type="range" class="form-range vol-slider" min="0" max="100" step="5" v-model.number="youtubeVolume" />
+                    <span class="vol-pct">{{ youtubeVolume }}%</span>
+                </div>
+
+                <button class="btn btn-secondary" @click="showFretboard = !showFretboard" :class="{ active: showFretboard }" v-if="!isDrum()" title="Shortcut: F">
+                    <font-awesome-icon :icon='["fas", "check"]' v-if="showFretboard" />
+                    Fretboard
+                </button>
+
+                <button class="btn btn-outline-info" @click="showTunerModal = true" title="Chromatic Bass Tuner">
+                    Tuner
+                </button>
+
+                <div class="select-percentage speed-control">
+                    <span>Speed:</span>
+                    <input type="range" class="form-range vol-slider" min="25" max="150" step="5" v-model.number="speed" />
+                    <input type="number" class="form-control" min="0" max="1000" step="1" v-model="speed" /> (%)
                 </div>
 
                 <div class="btn-edit" v-if="isLoggedIn">
@@ -1927,6 +2230,9 @@ export default defineComponent({
                 <!-- Simple sync edit -->
                 <div class="sync-offset ps-3 pe-3 p-2" v-if='syncMethod === "simple" && isLoggedIn && setting.showSyncOffset'>
                     Sync Offset: <input type="number" class="form-control" min="-100000" max="100000" step="0.1" v-model="simpleSyncSecond" /> s
+                    <button class="btn btn-sm btn-outline-info ms-2" @click="tapToSync" title="Set bar 1 to current playback position (Shortcut: T)">
+                        Tap Sync
+                    </button>
                 </div>
 
                 <!-- Youtube Player -->
@@ -2212,5 +2518,45 @@ $padding: 20px;
 .key-signature {
     position: absolute;
     margin-left: 30px;
+}
+
+.bass-volume-control {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(50, 57, 62, 0.9);
+    padding: 4px 10px;
+    border-radius: 6px;
+    height: 44px;
+    white-space: nowrap;
+
+    .vol-label {
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: #ced4da;
+    }
+
+    .vol-slider {
+        width: 80px;
+        cursor: pointer;
+    }
+
+    .vol-pct {
+        font-size: 0.78rem;
+        min-width: 36px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+    }
+}
+
+.speed-control {
+    .vol-slider {
+        width: 75px;
+        cursor: pointer;
+    }
+    input[type="number"] {
+        min-width: 68px;
+        width: 68px;
+    }
 }
 </style>
