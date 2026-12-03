@@ -16,6 +16,7 @@ export default defineComponent({
             ready: false,
             isLoggedIn: false,
             searchQuery: "",
+            selectedPlaylist: "",
             setting: {},
             recentLimit: 20,
         };
@@ -49,12 +50,28 @@ export default defineComponent({
     },
 
     computed: {
+        allPlaylists() {
+            const set = new Set();
+            for (const tab of this.tabList) {
+                if (Array.isArray(tab.playlists)) {
+                    for (const p of tab.playlists) {
+                        if (p) set.add(p);
+                    }
+                }
+            }
+            return Array.from(set).sort((a, b) => a.localeCompare(b));
+        },
+
         filteredTabList() {
-            if (!this.searchQuery.trim()) return this.tabList;
+            let list = this.tabList;
+            if (this.selectedPlaylist) {
+                list = list.filter((tab) => Array.isArray(tab.playlists) && tab.playlists.includes(this.selectedPlaylist));
+            }
+            if (!this.searchQuery.trim()) return list;
 
             const query = this.searchQuery.trim().toLowerCase();
 
-            return this.tabList.filter((tab) => {
+            return list.filter((tab) => {
                 const title = (tab.title || "").toLowerCase();
                 const artist = (tab.artist || "").toLowerCase();
                 return title.includes(query) || artist.includes(query);
@@ -171,6 +188,25 @@ export default defineComponent({
                             ✕
                         </button>
                     </div>
+                </div>
+
+                <div v-if="allPlaylists.length > 0" class="mb-2 ms-3 me-3 d-flex flex-wrap gap-1">
+                    <button
+                        class="btn btn-sm"
+                        :class='selectedPlaylist === "" ? "btn-primary" : "btn-outline-secondary"'
+                        @click='selectedPlaylist = ""'
+                    >
+                        All
+                    </button>
+                    <button
+                        v-for="pl in allPlaylists"
+                        :key="pl"
+                        class="btn btn-sm"
+                        :class='selectedPlaylist === pl ? "btn-primary" : "btn-outline-secondary"'
+                        @click="selectedPlaylist = pl"
+                    >
+                        {{ pl }}
+                    </button>
                 </div>
 
                 <div class="mb-2 ms-3">

@@ -452,22 +452,24 @@ export async function updateAudio(tab: TabInfo, filename: string, data: SyncRequ
     });
 }
 
-export async function addYoutube(id: string, videoID: string) {
+export async function addYoutube(id: string, videoID: string, title?: string) {
     await updateConfigJSON(id, async (config) => {
         // Check if already exists
         if (config.youtube.some((y: Youtube) => y.videoID === videoID)) {
             throw new Error("YouTube video already exists");
         }
 
-        config.youtube.push(YoutubeSchema.parse({ videoID }));
+        config.youtube.push(YoutubeSchema.parse({ videoID, title }));
     });
 }
 
 export async function updateYoutube(id: string, videoID: string, data: SyncRequest) {
     await updateConfigJSON(id, async (config) => {
         const existingIndex = config.youtube.findIndex((y: Youtube) => y.videoID === videoID);
+        const existingTitle = existingIndex >= 0 ? config.youtube[existingIndex].title : undefined;
         const youtubeData = YoutubeSchema.parse({
             videoID,
+            title: existingTitle,
             ...data,
         });
 

@@ -2,7 +2,7 @@ import { serve, ServerType } from "@hono/node-server";
 import { Context, Hono } from "@hono/hono";
 import * as fs from "@std/fs";
 import { auth, checkLogin, getCurrentSession, isFinishSetup, isLoggedIn } from "./auth.ts";
-import { SignUpSchema, SyncRequestSchema, UpdateTabFavSchema, UpdateTabInfoSchema, YoutubeAddDataSchema } from "./zod.ts";
+import { SignUpSchema, SyncRequestSchema, UpdateTabFavSchema, UpdateTabInfoSchema, YoutubeAddDataSchema, YoutubeNewTabSchema } from "./zod.ts";
 import { db, hasUser, isInitDB, kv, migrate } from "./db.ts";
 import { cors } from "@hono/hono/cors";
 import { serveStatic } from "@hono/hono/deno";
@@ -38,6 +38,7 @@ import "@std/dotenv/load";
 import { socketIO } from "./socket.ts";
 import * as cheerio from "cheerio";
 import { getSeparateJob, isModelInstalled, isOrtInstalled, isSeparateBusy, startMute, startSeparate } from "./separate.ts";
+import { searchYoutubeVideos } from "./youtube.ts";
 
 let httpServer: ServerType;
 
@@ -199,6 +200,52 @@ export async function main() {
         }
     });
 
+    // Create Tab from YouTube URL (empty bass template + linked YouTube video)
+    app.post("/api/new-tab/youtube", async (c) => {
+        try {
+            await checkLogin(c);
+
+            const body = await c.req.json();
+            const data = YoutubeNewTabSchema.parse(body);
+
+            let title = data.title;
+            let artist = data.artist;
+
+            if (!title || title === "YouTube Bass Tab") {
+                try {
+                    const oembedRes = await fetch(
+                        `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${encodeURIComponent(data.videoID)}&format=json`,
+                        { signal: AbortSignal.timeout(4000) },
+                    );
+                    if (oembedRes.ok) {
+                        const meta = await oembedRes.json();
+                        if (meta.title) {
+                            title = meta.title;
+                        }
+                        if (!artist && meta.author_name) {
+                            artist = meta.author_name;
+                        }
+                    }
+                } catch {
+                    // Ignore oEmbed failures
+                }
+            }
+
+            const srcDir = getSourceDir();
+            const templatePath = path.join(srcDir, "./extra/empty-bass.gp");
+            const bytes = await Deno.readFile(templatePath);
+            const id = await createTab(bytes, "gp", title, artist, path.basename(templatePath));
+            await addYoutube(id, data.videoID, title);
+
+            return c.json({
+                ok: true,
+                id,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
     // Create Empty Tab
     app.post("/api/new-tab/template/:type", async (c) => {
         try {
@@ -305,6 +352,29 @@ export async function main() {
             await updateTab(tab, data);
             return c.json({
                 ok: true,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
+    // Update Tab Playlists / Setlists
+    app.post("/api/tab/:id/playlists", async (c) => {
+        try {
+            await checkLogin(c);
+            const id = c.req.param("id");
+            const body = await c.req.json();
+            const rawList = Array.isArray(body?.playlists) ? body.playlists : [];
+            const playlists = [...new Set(rawList.map((s: unknown) => String(s || "").trim()).filter(Boolean))];
+
+            await checkTabExists(id);
+            await updateConfigJSON(id, async (config) => {
+                config.tab.playlists = playlists;
+            });
+
+            return c.json({
+                ok: true,
+                playlists,
             });
         } catch (e) {
             return generalError(c, e);
@@ -633,6 +703,21 @@ export async function main() {
         }
     });
 
+    // Search YouTube videos (/api/youtube/search?q=...)
+    app.get("/api/youtube/search", async (c) => {
+        try {
+            await checkLogin(c);
+            const q = c.req.query("q") || "";
+            const results = await searchYoutubeVideos(q);
+            return c.json({
+                ok: true,
+                results,
+            });
+        } catch (e) {
+            return generalError(c, e);
+        }
+    });
+
     // Add Youtube (/api/tab/${tabID}/youtube)
     app.post("/api/tab/:id/youtube", async (c) => {
         try {
@@ -642,11 +727,30 @@ export async function main() {
             const body = await c.req.json();
             const data = YoutubeAddDataSchema.parse(body);
 
+            let title = data.title;
+            if (!title) {
+                try {
+                    const oembedRes = await fetch(
+                        `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${encodeURIComponent(data.videoID)}&format=json`,
+                        { signal: AbortSignal.timeout(4000) },
+                    );
+                    if (oembedRes.ok) {
+                        const meta = await oembedRes.json();
+                        if (meta.title) {
+                            title = meta.title;
+                        }
+                    }
+                } catch {
+                    // Ignore oEmbed failures
+                }
+            }
+
             await checkTabExists(id);
-            await addYoutube(id, data.videoID);
+            await addYoutube(id, data.videoID, title);
 
             return c.json({
                 ok: true,
+                title,
             });
         } catch (e) {
             return generalError(c, e);
