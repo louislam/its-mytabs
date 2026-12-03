@@ -30,7 +30,8 @@ RUN apt update && \
     apt --yes --no-install-recommends install gosu ffmpeg python3 python3-venv libsndfile1 && \
     rm -rf /var/lib/apt/lists/* && \
     python3 -m venv /opt/ai-venv && \
-    /opt/ai-venv/bin/pip install --no-cache-dir yt-dlp librosa numpy scipy soundfile
+    /opt/ai-venv/bin/pip install --no-cache-dir yt-dlp librosa numpy scipy soundfile onnxruntime pretty_midi mir_eval resampy scikit-learn && \
+    /opt/ai-venv/bin/pip install --no-cache-dir --no-deps basic-pitch
 
 ENV PATH="/opt/ai-venv/bin:${PATH}"
 ENV NUMBA_CACHE_DIR="/tmp/numba_cache"
