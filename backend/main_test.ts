@@ -271,6 +271,15 @@ Deno.test({
         assertEquals(resAudio.status, 200);
         await resAudio.body?.cancel();
 
+        await addAudio(tab, new Uint8Array([0x00, 0x66, 0x74, 0x79, 0x70]), "auth.m4a");
+        const resM4a = await fetch(`${baseURL}/api/tab/${encodeURIComponent(id)}/audio/${encodeURIComponent("auth.m4a")}`, {
+            method: "GET",
+            headers: authed,
+        });
+        assertEquals(resM4a.status, 200);
+        assertEquals(resM4a.headers.get("content-type"), "audio/mp4");
+        await resM4a.body?.cancel();
+
         // Fetch the tab file with cookie
         const resFile = await fetch(`${baseURL}/api/tab/${encodeURIComponent(id)}/file`, {
             method: "GET",
