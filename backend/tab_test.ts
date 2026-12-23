@@ -330,6 +330,20 @@ Deno.test("addAudio", async () => {
     );
 });
 
+Deno.test("addAudio preserves m4a without reencoding", async () => {
+    const tabData = new Uint8Array([31, 32, 33]);
+    const id = await createTab(tabData, "gp", "M4A Test", "Audio Artist", "audio.gp");
+    const tab = await getTab(id);
+    const tabDirPath = path.join(tempDir, "tabs", id);
+    const audioData = new Uint8Array([0x00, 0x66, 0x74, 0x79, 0x70]);
+
+    await addAudio(tab, audioData, "test.m4a");
+
+    const audioFilePath = path.join(tabDirPath, "test.m4a");
+    assertEquals(await fs.exists(audioFilePath), true);
+    assertEquals(await Deno.readFile(audioFilePath), audioData);
+});
+
 Deno.test("removeAudio", async () => {
     const tabData = new Uint8Array([34, 35, 36]);
     const id = await createTab(tabData, "gp", "Remove Audio Test", "Audio Artist", "remove_audio.gp");

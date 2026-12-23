@@ -19,6 +19,7 @@ export const supportedAudioFormatList = [
     "mp3",
     "ogg",
     "flac",
+    "m4a",
 ];
 
 export const supportedAudioFormatCommaString = supportedAudioFormatList.map((ext) => {

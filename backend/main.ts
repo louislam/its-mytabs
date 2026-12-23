@@ -577,6 +577,7 @@ export async function main() {
             let mimeList: Record<string, string> = {
                 "mp3": "audio/mpeg",
                 "ogg": "audio/ogg",
+                "m4a": "audio/mp4",
             };
 
             const ext = filename.split(".").pop()?.toLowerCase();
