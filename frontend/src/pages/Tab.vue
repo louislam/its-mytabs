@@ -58,6 +58,9 @@ export default defineComponent({
             tracks: [],
             showTrackList: false,
             showAudioList: false,
+            cursorSyncRaf: null,
+            lastSynthPos: null,
+            origCursorUpdateTick: null,
             tab: {},
             playing: false,
             enableCountIn: false,
@@ -225,8 +228,10 @@ export default defineComponent({
                     this.api.play();
                 }
 
+                this.startCursorSyncLoop();
                 requestWakeLock();
             } else {
+                this.stopCursorSyncLoop();
                 countIn.cancel();
                 this.isCountingIn = false;
                 this.api.pause();
@@ -867,6 +872,35 @@ export default defineComponent({
                     },
                 });
 
+                // Track live synth playback position against AudioContext.currentTime so
+                // the beat cursor compensates for WebAudio buffer + hardware output latency.
+                this.api.playerPositionChanged.on((e) => {
+                    if (!e) {
+                        return;
+                    }
+                    const ctx = this.api?.player?.output?.context;
+                    const cursorSpeed = e.originalTempo > 0 ? e.modifiedTempo / e.originalTempo : 1;
+                    this.lastSynthPos = {
+                        tick: e.currentTick,
+                        modifiedTempo: e.modifiedTempo > 0 ? e.modifiedTempo : 120,
+                        cursorSpeed,
+                        ctxTime: ctx ? ctx.currentTime : null,
+                        perfTime: performance.now(),
+                        isSeek: !!e.isSeek,
+                    };
+                });
+
+                if (typeof this.api._cursorUpdateTick === "function") {
+                    const origCursorUpdateTick = this.api._cursorUpdateTick.bind(this.api);
+                    this.origCursorUpdateTick = origCursorUpdateTick;
+                    this.api._cursorUpdateTick = (tick, stop, cursorSpeed, shouldScroll = false, forceUpdate = false) => {
+                        if (this.currentAudio === "synth" && this.playing && !stop && !forceUpdate) {
+                            return;
+                        }
+                        return origCursorUpdateTick(tick, stop, cursorSpeed, shouldScroll, forceUpdate);
+                    };
+                }
+
                 // Exposing api to window for debugging
                 window.api = this.api;
 
@@ -1025,6 +1059,9 @@ export default defineComponent({
         },
 
         destroyContainer() {
+            this.stopCursorSyncLoop();
+            this.origCursorUpdateTick = null;
+            this.lastSynthPos = null;
             this.api?.destroy();
             this.api = undefined;
 
@@ -1052,6 +1089,74 @@ export default defineComponent({
             countIn.cancel();
             this.isCountingIn = false;
             this.seekDownBeat = null;
+        },
+
+        /**
+         * Compute the WebAudio synth output pipeline lead (ms) between when alphaTab
+         * fires playerPositionChanged and when those samples actually leave the speakers.
+         *
+         * In ScriptProcessor fallback mode (e.g. plain HTTP on LAN where AudioWorklet is
+         * unavailable), onaudioprocess fills 4096-frame buffers scheduled +1 buffer ahead
+         * (e.playbackTime = ctx.currentTime + B) and immediately triggers onSamplesPlayed(4096)
+         * (+B more), making the reported position lead speaker output by 2*B + baseLatency + outputLatency.
+         */
+        getWebAudioLatencyMs() {
+            if (this.currentAudio !== "synth" || !this.api?.player?.output) {
+                return 0;
+            }
+            const out = this.api.player.output;
+            const ctx = out.context;
+            if (!ctx) {
+                return 0;
+            }
+            const sampleRate = ctx.sampleRate || 44100;
+            const outLatMs = (ctx.outputLatency || 0) * 1000;
+            const baseLatMs = (ctx.baseLatency || 0) * 1000;
+            if (out._audioNode) {
+                const bufMs = (4096 / sampleRate) * 1000;
+                return 2 * bufMs + baseLatMs + outLatMs;
+            }
+            const quantumMs = (128 / sampleRate) * 1000;
+            return 2 * quantumMs + baseLatMs + outLatMs;
+        },
+
+        startCursorSyncLoop() {
+            this.stopCursorSyncLoop();
+            this.lastSynthPos = null;
+
+            const step = () => {
+                if (!this.playing || !this.api) {
+                    this.cursorSyncRaf = null;
+                    return;
+                }
+                if (this.currentAudio === "synth" && this.lastSynthPos && this.origCursorUpdateTick && !this.lastSynthPos.isSeek) {
+                    const pos = this.lastSynthPos;
+                    const ctx = this.api.player?.output?.context;
+                    let elapsedMs = 0;
+                    if (ctx && pos.ctxTime !== null) {
+                        elapsedMs = Math.max(0, Math.min(150, (ctx.currentTime - pos.ctxTime) * 1000));
+                    } else {
+                        elapsedMs = Math.max(0, Math.min(150, performance.now() - pos.perfTime));
+                    }
+                    const latencyMs = this.getWebAudioLatencyMs();
+                    const deltaMs = elapsedMs - latencyMs;
+                    const bpm = pos.modifiedTempo || 120;
+                    const deltaTicks = Math.round((deltaMs * bpm * 960) / 60000);
+                    const minTick = Math.min(0, pos.tick);
+                    const correctedTick = Math.max(minTick, pos.tick + deltaTicks);
+                    this.origCursorUpdateTick(correctedTick, false, pos.cursorSpeed || 1, false, false);
+                }
+                this.cursorSyncRaf = requestAnimationFrame(step);
+            };
+
+            this.cursorSyncRaf = requestAnimationFrame(step);
+        },
+
+        stopCursorSyncLoop() {
+            if (this.cursorSyncRaf !== null) {
+                cancelAnimationFrame(this.cursorSyncRaf);
+                this.cursorSyncRaf = null;
+            }
         },
 
         simpleSync(offset) {
